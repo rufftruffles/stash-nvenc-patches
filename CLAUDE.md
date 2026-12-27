@@ -56,6 +56,8 @@ The Dockerfile verifies patches with `grep -q` checks for key symbols after copy
 
 ## Key Architecture Concepts
 
+**Generated-video codec setting (upstream #7367):** upstream lets users pick H264, HEVC or AV1 for previews and marker previews (`models.GeneratedVideoCodec`, software encoders in `pkg/scene/generate/codec.go`). `getPreviewVideoCodec(codec)` only returns the hardware encoder for H264 (or unset); HEVC and AV1 always use upstream's `videoEncoderArgs`, because upstream deliberately never swaps a codec the user picked, and our NVENC path only produces H264. `useHardware` is therefore `codec != VideoEncoder(options.Codec)`, not `!= libx264`.
+
 **Full GPU preview/marker videos:** `codec_hardware.go` exports `HWCodecMP4Compatible()`, which returns the best available hardware codec. With NVENC, `preview.go` and `marker_preview.go` first try a full GPU pipeline (`-hwaccel cuda -hwaccel_output_format cuda`, `scale_cuda=...:format=yuv420p`, `h264_nvenc`). If ffmpeg exits with an error, they retry with CPU decoding plus `hwupload_cuda` and NVENC, and skip the GPU attempt for the rest of that video (`previewVideoChunkHW`). NVDEC rejects 10-bit and 4:2:2 h264, which is what the fallback is for; do not remove it, because the image is public.
 
 **CUDA keep-warm:** without GPU persistence mode on the host, the NVIDIA driver reloads GPU firmware whenever no process holds a context, adding ~1.7-2 s to every ffmpeg run (a preview segment goes from ~0.47 s to ~2.5 s). `FFMpeg.HoldHWDevice` (`hw_keepwarm.go`) starts one idle `ffmpeg -init_hw_device cuda -re -f lavfi -i nullsrc=s=16x16:r=1 -f null -` while preview or marker videos are generating, and kills it 60 s after the last job. It is NVENC-only, disables itself if the holder exits within 2 s (no usable CUDA), and uses `Pdeathsig` on Linux so it dies with Stash. Keep the three `hw_keepwarm*.go` files together: the `_linux`/`_other` pair provides `setParentDeathSignal` per platform.
@@ -109,9 +111,11 @@ the same digest:
 
 ## Go Toolchain Pin
 
-The builder stage is pinned to `golang:1.25-trixie`. Upstream declares `go 1.25.0` and builds
-its own images with golang:1.25.9, while `golang:latest` (Go 1.27) fails to compile the
-transitive dependency `github.com/enetx/http2`. Do not move it back to `latest`.
+The builder stage is pinned to `golang:1.27-trixie`, matching upstream's `go 1.27.0` in go.mod
+(December 2026). Keep the pin equal to upstream's go directive: `GOTOOLCHAIN=auto` would
+otherwise download the newer toolchain on every build. Don't use `golang:latest`: a Go
+release ahead of upstream broke the build once (`enetx/http2` under Go 1.27 in August 2026).
+When verifying locally, use `GOTOOLCHAIN=go<version from go.mod>`.
 
 ## Base Image
 
