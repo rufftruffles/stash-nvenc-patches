@@ -111,6 +111,8 @@ watch -n 1 nvidia-smi
 | Phash, cover and marker screenshots | CPU | CPU | CPU (stock Stash) |
 | WebP previews | CPU | CPU | CPU (libwebp) |
 
+GPU encoding applies when the preview codec setting (Settings → System) is H.264, the default. If you choose HEVC or AV1 there, previews use Stash's CPU encoders for that codec instead.
+
 If the GPU cannot decode a source (NVDEC does not support 10-bit or 4:2:2 h264, for example), that video's previews automatically fall back to CPU decoding with NVENC encoding. 10-bit HEVC stays fully on the GPU.
 
 ### Why single-frame tasks stay on the CPU

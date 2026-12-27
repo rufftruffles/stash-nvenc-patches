@@ -13,6 +13,7 @@ import (
 	"github.com/stashapp/stash/pkg/ffmpeg/transcoder"
 	"github.com/stashapp/stash/pkg/fsutil"
 	"github.com/stashapp/stash/pkg/logger"
+	"github.com/stashapp/stash/pkg/models"
 )
 
 const (
@@ -31,6 +32,7 @@ type PreviewOptions struct {
 	ExcludeEnd      string
 
 	Preset string
+	Codec  models.GeneratedVideoCodec
 
 	Audio bool
 }
@@ -98,7 +100,7 @@ func (g *Generator) previewVideo(input string, videoDuration float64, options Pr
 
 	return func(lockCtx *fsutil.LockContext, tmpFn string) error {
 		// keep the GPU initialised across this video's segment processes
-		release := g.Encoder.HoldHWDevice(g.getPreviewVideoCodec())
+		release := g.Encoder.HoldHWDevice(g.getPreviewVideoCodec(options.Codec))
 		defer release()
 
 		// a list of tmp files used during the preview generation
@@ -117,7 +119,7 @@ func (g *Generator) previewVideo(input string, videoDuration float64, options Pr
 			logger.Warnf("[generator] Segment duration (%f) too short. Using %f instead.", options.SegmentDuration, minSegmentDuration)
 		}
 
-		fullHW := g.previewFullHW()
+		fullHW := g.previewFullHW(options.Codec)
 
 		for i := 0; i < options.Segments; i++ {
 			chunkFile, err := g.tempFile(g.ScenePaths, mp4Pattern)
@@ -135,6 +137,7 @@ func (g *Generator) previewVideo(input string, videoDuration float64, options Pr
 				OutputPath: chunkFile.Name(),
 				Audio:      options.Audio,
 				Preset:     options.Preset,
+				Codec:      options.Codec,
 			}
 
 			if err := g.previewVideoChunkHW(lockCtx, input, chunkOptions, fallback, useVsync2, &fullHW); err != nil {
@@ -164,12 +167,13 @@ func (g *Generator) previewVideoSingle(input string, videoDuration float64, opti
 			OutputPath: tmpFn,
 			Audio:      options.Audio,
 			Preset:     options.Preset,
+			Codec:      options.Codec,
 		}
 
-		release := g.Encoder.HoldHWDevice(g.getPreviewVideoCodec())
+		release := g.Encoder.HoldHWDevice(g.getPreviewVideoCodec(options.Codec))
 		defer release()
 
-		fullHW := g.previewFullHW()
+		fullHW := g.previewFullHW(options.Codec)
 		return g.previewVideoChunkHW(lockCtx, input, chunkOptions, fallback, useVsync2, &fullHW)
 	}
 }
@@ -180,19 +184,22 @@ type previewChunkOptions struct {
 	OutputPath string
 	Audio      bool
 	Preset     string
+	Codec      models.GeneratedVideoCodec
 }
 
-// getPreviewVideoCodec returns the video codec to use for preview generation.
-// If hardware acceleration is enabled and a compatible hardware codec is available,
-// returns the hardware codec. Otherwise returns libx264.
-func (g Generator) getPreviewVideoCodec() ffmpeg.VideoCodec {
-	if g.FFMpegConfig.GetTranscodeHardwareAcceleration() {
+// getPreviewVideoCodec returns the encoder to use for preview generation with the
+// configured generated-video codec. For H.264, if hardware acceleration is enabled
+// and a compatible hardware encoder is available, that encoder is returned. Every
+// other case, including HEVC and AV1, uses upstream's software encoder for the
+// codec, so a codec the user chose is never swapped for another one.
+func (g Generator) getPreviewVideoCodec(codec models.GeneratedVideoCodec) ffmpeg.VideoCodec {
+	if (codec == "" || codec == models.GeneratedVideoCodecH264) && g.FFMpegConfig.GetTranscodeHardwareAcceleration() {
 		if hwcodec := g.Encoder.HWCodecMP4Compatible(); hwcodec != nil {
 			logger.Debugf("[generator] Using hardware codec for preview generation: %s", hwcodec.Name)
 			return *hwcodec
 		}
 	}
-	return ffmpeg.VideoCodecLibX264
+	return VideoEncoder(codec)
 }
 
 // isNVENC reports whether codec is one of the NVENC encoders.
@@ -203,8 +210,8 @@ func isNVENC(codec ffmpeg.VideoCodec) bool {
 // previewFullHW reports whether preview video should first be attempted with a
 // full GPU pipeline, where decoding, scaling and encoding all happen on the GPU.
 // Only NVENC is supported; other hardware encoders keep the CPU-decode path.
-func (g Generator) previewFullHW() bool {
-	return isNVENC(g.getPreviewVideoCodec())
+func (g Generator) previewFullHW(codec models.GeneratedVideoCodec) bool {
+	return isNVENC(g.getPreviewVideoCodec(codec))
 }
 
 // fullHWScaleFilter scales on the GPU. Converting to 8-bit 4:2:0 lets NVENC take
@@ -231,8 +238,8 @@ func (g Generator) previewVideoChunkHW(lockCtx *fsutil.LockContext, fn string, o
 }
 
 func (g Generator) previewVideoChunk(lockCtx *fsutil.LockContext, fn string, options previewChunkOptions, fallback bool, useVsync2 bool, fullHW bool) error {
-	codec := g.getPreviewVideoCodec()
-	useHardware := codec != ffmpeg.VideoCodecLibX264
+	codec := g.getPreviewVideoCodec(options.Codec)
+	useHardware := codec != VideoEncoder(options.Codec)
 	fullHW = fullHW && isNVENC(codec)
 
 	var videoFilter ffmpeg.VideoFilter
@@ -259,13 +266,11 @@ func (g Generator) previewVideoChunk(lockCtx *fsutil.LockContext, fn string, opt
 			"-cq", "21",
 		)
 	default:
+		// Software encoding with the configured codec (H.264, HEVC or AV1)
 		videoArgs = videoArgs.VideoFilter(videoFilter)
+		_, codecArgs := videoEncoderArgs(options.Codec, options.Preset, 21)
+		videoArgs = append(videoArgs, codecArgs...)
 		videoArgs = append(videoArgs,
-			"-pix_fmt", "yuv420p",
-			"-profile:v", "high",
-			"-level", "4.2",
-			"-preset", options.Preset,
-			"-crf", "21",
 			"-threads", "4",
 			"-strict", "-2",
 		)
